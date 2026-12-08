@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -42,7 +41,9 @@ func (s *Server) Subscribe() http.Handler {
 
 		// Local change: refuse blocklisted / over-rate clients before the
 		// upgrade and before any DB work (see subscribe_guard.go).
-		if status := guard.admit(clientIP(r), time.Now()); status != 0 {
+		client := guard.clientIP(r)
+		log = log.With().Str("client", client).Logger()
+		if status := guard.admit(client, time.Now()); status != 0 {
 			log.Debug().Msgf("Subscription refused (%d) for %q", status, remote)
 			http.Error(w, http.StatusText(status), status)
 			return
@@ -67,7 +68,7 @@ func (s *Server) Subscribe() http.Handler {
 			log.Debug().Err(err).Msgf("Connection upgrade failed: %s", err)
 			return
 		}
-		remote = strings.SplitN(remote, ",", 2)[0]
+		remote = client // the address the guard admitted, for the per-subscriber metrics
 		s.streamLabels(log.WithContext(ctx), c, cursor, remote)
 		log.Info().Msgf("Connection closed")
 	})

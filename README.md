@@ -128,6 +128,8 @@ compression is disabled in `subscribe.go` (see the gotcha below), and
 | `PORT` | no | `8080` | public listener; set by Railway |
 | `SUBSCRIBE_BLOCKLIST` | no | `149.56.131.111` | comma-separated client IPs refused (403) on `subscribeLabels` |
 | `SUBSCRIBE_MAX_PER_MIN` | no | `6` | `subscribeLabels` connection attempts per client IP per minute (429 over it; `0` disables) |
+| `SUBSCRIBE_XFF_HOPS` | no | `2` in `entrypoint.sh` (Railway), else `0` (the TCP peer) | proxies appending to `X-Forwarded-For` in front of the labeler; the client is that many entries from the right (Railway: 2) |
+| `SUBSCRIBE_CLIENT_IP_HEADER` | no | — | header the proxy sets with the client address, used instead (behind Cloudflare: `Cf-Connecting-Ip`). Only safe when **every** way to reach the labeler goes through that proxy, which overwrites the header (e.g. listening on loopback behind cloudflared) |
 | `ADMIN_PORT` | no | `8081` | localhost-only `POST /label` |
 | `POLL_INTERVAL_S` | no | `300` | how often to poll the feed (seconds) |
 | `DB_PATH` | no | `$RAILWAY_VOLUME_MOUNT_PATH/bw-labels.sqlite` | SQLite label store |

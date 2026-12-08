@@ -16,6 +16,9 @@ ADMIN_PORT="${ADMIN_PORT:-8081}"  # localhost-only: POST /label
 # ~2 TB/month of egress. Set SUBSCRIBE_BLOCKLIST="" to clear.
 export SUBSCRIBE_BLOCKLIST="${SUBSCRIBE_BLOCKLIST-149.56.131.111}"
 export SUBSCRIBE_MAX_PER_MIN="${SUBSCRIBE_MAX_PER_MIN:-6}"
+# This image runs only on Railway, where its edge and an internal proxy append to X-Forwarded-For
+# (subscribe_guard.go). Elsewhere, set the count for that ingress (0 = trust only the TCP peer).
+export SUBSCRIBE_XFF_HOPS="${SUBSCRIBE_XFF_HOPS:-2}"
 
 mkdir -p "$(dirname "$DB_PATH")"
 
