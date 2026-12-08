@@ -110,8 +110,10 @@ docs/plans/           design docs (dated; treat as source of truth for the why)
 vendor-labeler/       bsky-watch/labeler, vendored (upstream bf2d37a, +1 patch)
 ```
 
-The one local change to upstream is in `vendor-labeler/server/subscribe.go`:
-WebSocket compression is disabled (see the gotcha below).
+The local changes to upstream are in `vendor-labeler/server/`: WebSocket
+compression is disabled in `subscribe.go` (see the gotcha below), and
+`subscribe_guard.go` adds per-IP admission control to `subscribeLabels`
+(a blocklist and a reconnect rate limit; see the env vars).
 
 ## Environment variables
 
@@ -124,6 +126,8 @@ WebSocket compression is disabled (see the gotcha below).
 | `LABELER_ENDPOINT` | yes | — | public HTTPS URL of this service |
 | `PDS_URL` | no | `https://bsky.social` | PDS for login |
 | `PORT` | no | `8080` | public listener; set by Railway |
+| `SUBSCRIBE_BLOCKLIST` | no | `149.56.131.111` | comma-separated client IPs refused (403) on `subscribeLabels` |
+| `SUBSCRIBE_MAX_PER_MIN` | no | `6` | `subscribeLabels` connection attempts per client IP per minute (429 over it; `0` disables) |
 | `ADMIN_PORT` | no | `8081` | localhost-only `POST /label` |
 | `POLL_INTERVAL_S` | no | `300` | how often to poll the feed (seconds) |
 | `DB_PATH` | no | `$RAILWAY_VOLUME_MOUNT_PATH/bw-labels.sqlite` | SQLite label store |

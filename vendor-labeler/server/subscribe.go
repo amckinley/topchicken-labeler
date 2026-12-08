@@ -28,6 +28,7 @@ func (s *Server) Subscribe() http.Handler {
 		// transfer. Plain frames connect fine.
 		EnableCompression: false,
 	}
+	guard := newSubscribeGuardFromEnv()
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -37,6 +38,14 @@ func (s *Server) Subscribe() http.Handler {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
 			remote = fmt.Sprintf("%s (via %s)", forwarded, r.RemoteAddr)
 			log = log.With().Str("forwarded_for", forwarded).Logger()
+		}
+
+		// Local change: refuse blocklisted / over-rate clients before the
+		// upgrade and before any DB work (see subscribe_guard.go).
+		if status := guard.admit(clientIP(r), time.Now()); status != 0 {
+			log.Debug().Msgf("Subscription refused (%d) for %q", status, remote)
+			http.Error(w, http.StatusText(status), status)
+			return
 		}
 
 		log.Info().Msgf("Subscription request from %q", remote)

@@ -11,6 +11,12 @@ DB_PATH="${DB_PATH:-${RAILWAY_VOLUME_MOUNT_PATH:-/data}/labels.sqlite}"
 PORT="${PORT:-8080}"        # public: queryLabels + subscribeLabels (Railway sets PORT)
 ADMIN_PORT="${ADMIN_PORT:-8081}"  # localhost-only: POST /label
 
+# subscribeLabels admission control (vendor-labeler/server/subscribe_guard.go).
+# 149.56.131.111 ("Label Indexer", OVH) reconnected ~320x/hour replaying history:
+# ~2 TB/month of egress. Set SUBSCRIBE_BLOCKLIST="" to clear.
+export SUBSCRIBE_BLOCKLIST="${SUBSCRIBE_BLOCKLIST-149.56.131.111}"
+export SUBSCRIBE_MAX_PER_MIN="${SUBSCRIBE_MAX_PER_MIN:-6}"
+
 mkdir -p "$(dirname "$DB_PATH")"
 
 # Substitute env into the config template (no secrets in the repo).
