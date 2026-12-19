@@ -155,3 +155,20 @@ admin API); no separate backfill step, matching the existing pattern.
    sweep (verified via a sentinel post disappearing from `queryLabels`).
 3. Verified end-to-end against a local labeler binary + scratch SQLite:
    negate-without-cid leaves the label served; negate-with-cid suppresses it.
+
+## Audit, 2026-12-19: where this plan was wrong
+
+Checked against every crowning (226) and dave's own posts:
+
+- **Window.** Not 36h/12h around the crowning. Since 2026-07-11 the bot runs at
+  14:00 UK time and judges posts **indexed during the previous UTC day**. Winners
+  were up to 38h old; `indexedAt` fits all 159 winners since then, `createdAt`
+  misses one (posted 23:59:59.6, indexed after midnight).
+- **Replies count.** 11 of 226 winners were replies (10 to other people).
+- **Grace Limit** is Grace's follower count (raised by hand), not 7,000: Grace
+  (8,975) and dame.is (7,159) kept winning. With these three, the eligible labels
+  had missed 28 of 163 winners.
+- **Pool**: since 2026-06-01, followers whom none of dave's follows follow are
+  passed over (255 of 642 followers-only accounts).
+
+`poller.py` implements all four; see the README's Labels section.

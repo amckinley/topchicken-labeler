@@ -15,13 +15,18 @@ Subscribe: [topchicken-labeler.bsky.social](https://bsky.app/profile/topchicken-
 
 ## What's a Top Chicken?
 
-A Bluesky meme. Each day, one account earns the crown: the account under the
-**7,000-follower "Grace Limit"** whose post got the most likes. Each daily
-crowning judges posts with a "36 hour look back, 12 hour outcome" (per dave's
-description of his script): a crowning at time T judges posts created in
-`[T−36h, T−12h]` — the 12h delay lets likes settle before the outcome is
-called. The candidate pool is [@dave.9000ish.uk](https://bsky.app/profile/dave.9000ish.uk)'s
-following + followers (~750 accounts). It started from Grace
+A Bluesky meme. Each day, one account earns the crown: the account within the
+**"Grace Limit"** whose post got the most likes. The limit is Grace's own follower
+count: it started at 7,000, and dave raises it by hand as she grows, so she and
+accounts up to her count stay in. The bot runs at 14:00 UK time and judges every
+post (replies included, reposts not) **indexed during the previous UTC day**,
+likes as at run time (dave, 2026-07-11: "Eligibility window:
+2026-07-10T00:00:00Z to 2026-07-11T00:00:00Z (38h lookback, 14h minimum age;
+as-of 2026-07-11T14:00:00Z)"). The candidate pool is
+[@dave.9000ish.uk](https://bsky.app/profile/dave.9000ish.uk)'s follows, plus his
+followers whom at least one of his follows also follows (since 2026-06-01: "if it's
+a follower that isn't followed by anyone i'm following then i'm afraid it'll be
+passed over"). It started from Grace
 ([@gracekind.net](https://bsky.app/profile/gracekind.net)) saying "gm top
 chickens" in 2024.
 
@@ -47,20 +52,28 @@ alum badge. All at severity `inform` (neutral badge, no blur).
 | `tiptop-chicken` | TipTop Chicken 👑 | account DID | highest all-time score ever (moves only when the record is broken) |
 | `top-chicken-alumni` | Top Chicken Alum | account DID | has held the crown before (and isn't currently 🐔/👑) |
 | `top-chicken-post` | Top Chicken Post 🥇 | post URI | the specific post that won a daily crown |
-| `top-chicken-eligible` | Top Chicken Eligible 🐣 | post URI | currently eligible to win — unjudged top-level post by an under-limit pool account (transient) |
+| `top-chicken-eligible` | Top Chicken Eligible 🐣 | post URI | currently eligible to win — unjudged post or reply by a pool account within the Grace Limit (transient) |
 
 DIDs (not handles) are the identity key throughout, pulled from the announcement
 mention facets — self-healing across handle renames (e.g. `codetard.bsky.social`
 → `vibe-coded.com` is one DID, one alumnus).
 
 `top-chicken-eligible` is the odd one out: it's **computed, not mirrored**, from
-our approximation of the rules — a top-level post (no replies; reposts skipped;
-quote posts count) with `createdAt > last crowning − 12h` (not yet judged),
-floored at `now − 36h`, by a pool account under the Grace Limit at sweep time.
-It's asserted while the post is in the running and negated once a crowning has
-judged it, so expect roughly 500–800 live at any moment and edge-case divergence
-from whatever dave's script actually does. Design history:
-`docs/plans/2026-07-07-eligible-post-labels.md`.
+the rules above — a post or reply (reposts skipped) by a pool account within the
+Grace Limit at sweep time, with `indexedAt` on or after 00:00Z of the UTC day the
+last crowning happened (that crowning judged the day before; floored at yesterday
+00:00Z, since a run only looks one day back). It's asserted while the post is in
+the running and negated once a crowning has judged it: expect roughly 3,000–5,000
+live. Backtested on 2026-12-19 against every crowning since the 2026-07-11 rule
+fix: all 159 winning posts fall in the window. The sweep doesn't run until the crown
+mirror has read the last crowning (after a restart). Design history:
+`docs/plans/2026-07-07-eligible-post-labels.md` (its 36h/12h window and top-level
+rule were wrong; see the audit note there).
+
+Crown labels are retracted when the announcer deletes a crowning (2026-07-07: Grace
+announced, deleted, then cee.wtf announced): `crown-state.json` records what was
+asserted, and a crowning that disappears loses its post and account labels, unless
+the fetched crowning count dropped by more than 2 (a partial fetch).
 
 ## Architecture
 
@@ -70,7 +83,10 @@ Built on the off-the-shelf **[bsky-watch/labeler](https://github.com/bsky-watch/
 AppView ingester (Vortex) verifies with — so signatures match by construction.
 The only logic we own is a small Python poller.
 
-One Railway service, single replica, two processes (see `entrypoint.sh`):
+One host, single instance, two processes. Since 2026-12-18 it runs on the R720
+(NixOS, two systemd units: `hosts/r720/topchicken-labeler.nix` in the infra repo),
+behind a Cloudflare Tunnel at https://topchicken.thebadcode.com. It ran on Railway
+before (`entrypoint.sh`, `Dockerfile`, `railway.json` are from then):
 
 1. **bsky-watch labeler** (`vendor-labeler/`, Go) — serves
    `com.atproto.label.queryLabels` + `subscribeLabels` on `$PORT`, persists to
@@ -92,10 +108,9 @@ One Railway service, single replica, two processes (see `entrypoint.sh`):
      a no-op for never-labeled posts — so labels stranded by a lost state file
      or a past bug self-clean within one sweep.
 
-State lives on the Railway **volume** (`DB_PATH`, default
-`$RAILWAY_VOLUME_MOUNT_PATH/bw-labels.sqlite`). **Single replica is required** —
-Railway volumes can't attach to multiple replicas, and a labeller needs one
-writer / one cursor sequence anyway.
+State lives in `/var/lib/topchicken-labeler` on the R720 (`bw-labels.sqlite`, the
+eligible, crown and pool state files). **One instance only**: a labeller needs one
+writer / one cursor sequence.
 
 ## Source layout
 

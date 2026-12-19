@@ -63,20 +63,39 @@ L_RECORD = "tiptop-chicken"
 L_POST = "top-chicken-post"
 L_ELIGIBLE = "top-chicken-eligible"
 
-GRACE_LIMIT = 7000
-# Crowning at time T judges posts created in [T-36h, T-12h] ("36 hour look back,
-# 12 hour outcome" — the 12h delay lets likes settle). So a post is still in the
-# running iff it's newer than last_crowning - 12h. The 36h floor bounds the
-# window if the announcer goes quiet.
-JUDGE_DELAY_S = 12 * 3600
-ELIGIBLE_LOOKBACK_MAX_S = 36 * 3600
-ELIGIBLE_MAX_PAGES = 20     # safety cap per account
+# The Grace Limit is Grace's own follower count: dave raises the cap by hand as she
+# grows ("I saw she'd past previous followers limit so I upped it", 2026-06-20), and
+# she and accounts between 7000 and her count keep winning. So contenders may have
+# up to Grace's current count (inclusive), never less than the original 7000.
+GRACE_HANDLE = "gracekind.net"
+GRACE_LIMIT_FLOOR = 7000
+# The judging window (dave, 2026-07-11: "Eligibility window: 2026-07-10T00:00:00Z
+# to 2026-07-11T00:00:00Z (38h lookback, 14h minimum age; as-of
+# 2026-07-11T14:00:00Z)"): the bot runs at 14:00 UK time and judges every post
+# indexed during the previous UTC day, likes as at run time. Matching on
+# indexedAt fits all 159 winners since then (createdAt misses one posted at
+# 23:59:59.6 and indexed after midnight). Replies count (11 of 226 winners were
+# replies); reposts don't.
+ELIGIBLE_MAX_PAGES = 30     # safety cap per account (replies included)
 # Eligible labels are only ever asserted on posts newer than cutoff_ts, so any
 # stranded label (one we asserted but lost track of) belongs to a post created
 # in [cutoff_ts − HEAL_WINDOW_S, cutoff_ts). Negating every top-level post in
 # that window each sweep cleans up stranded labels without relying solely on the
 # state file.
 HEAL_WINDOW_S = 24 * 3600
+# Retraction guard: a crowning the announcer deletes (2026-07-07: Grace announced,
+# then deleted and re-announced as cee.wtf) must lose its labels, but a partial
+# feed fetch must not mass-negate. Retract only when the fetched crowning count
+# hasn't dropped by more than this.
+RETRACT_MAX_DROP = 2
+CROWN_STATE_PATH = os.environ.get(
+    "CROWN_STATE_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(ELIGIBLE_STATE_PATH)), "crown-state.json"),
+)
+POOL_CACHE_PATH = os.environ.get(
+    "POOL_CACHE_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(ELIGIBLE_STATE_PATH)), "pool-cache.json"),
+)
 
 
 def _req(url, token=None, method="GET", body=None):
@@ -126,7 +145,16 @@ def winner_did(record, handle):
                 first = feat.get("did")
             if seg == target:
                 return feat.get("did")
-    return first
+    if first:
+        return first
+    # No mention facet at all (dave's first crowning, 2026-05-08): resolve the handle.
+    try:
+        d, _ = _req(f"{APPVIEW}/xrpc/com.atproto.identity.resolveHandle?"
+                    + urllib.parse.urlencode({"handle": handle}))
+        return d.get("did")
+    except Exception as e:
+        print(f"  ! resolveHandle {handle}: {e}", flush=True)
+        return None
 
 
 def winning_post(record):
@@ -176,6 +204,7 @@ def build_state(token):
             record_did, record_likes = did, likes
     winning_posts = [(c[3], c[4]) for c in deduped if c[3]]
     return {
+        "crownings": len(deduped),
         "current": current,
         "alumni": alumni,
         "record": record_did,
@@ -217,6 +246,68 @@ def desired_account_label(did, state):
     if did == state["current"]:
         return L_CURRENT
     return L_ALUMNI
+
+
+def _load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def _save_json(path, data):
+    dir_ = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=dir_, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def retract(state):
+    """Negate crown labels whose crowning has disappeared from the announcer feeds.
+
+    crown-state.json remembers what was asserted ({crownings, posts: {uri: cid},
+    dids: [...]}). The first run only records the current set. Returns the number
+    of labels negated."""
+    prev = _load_json(CROWN_STATE_PATH, None)
+    want_posts = {uri: cid for uri, cid in state["winning_posts"]}
+    want_dids = set(state["alumni"])
+    keep_posts, keep_dids, n = dict(want_posts), set(want_dids), 0
+    count = state["crownings"]
+    if prev is not None:
+        gone_posts = {u: c for u, c in prev.get("posts", {}).items() if u not in want_posts}
+        gone_dids = set(prev.get("dids", [])) - want_dids
+        if (gone_posts or gone_dids) and state["crownings"] < prev.get("crownings", 0) - RETRACT_MAX_DROP:
+            print(f"  ! retraction skipped: {state['crownings']} crownings fetched, "
+                  f"{prev.get('crownings')} last time (partial feed?)", flush=True)
+            keep_posts.update(gone_posts)
+            keep_dids |= gone_dids
+            count = prev.get("crownings", 0)  # keep the full count, or the next partial fetch passes
+        else:
+            for uri, cid in gone_posts.items():
+                if add_label(uri, L_POST, neg=True, cid=cid) is None:
+                    keep_posts[uri] = cid
+                else:
+                    n += 1
+                    print(f"  retracted {L_POST} {uri}", flush=True)
+            for did in gone_dids:
+                ok = all(add_label(did, v, neg=True) is not None for v in ACCOUNT_LABELS)
+                if ok:
+                    n += 1
+                    print(f"  retracted account labels {did}", flush=True)
+                else:
+                    keep_dids.add(did)
+    _save_json(CROWN_STATE_PATH, {"crownings": count, "posts": keep_posts,
+                                  "dids": sorted(keep_dids)})
+    return n
 
 
 def reconcile(state):
@@ -272,28 +363,87 @@ def _save_eligible_state(state):
         raise
 
 
-def _get_pool_dids():
-    """Union of followers and follows of POOL_ACTOR (unauthenticated)."""
+def _graph(rel):
     dids = set()
-    for rel in ("getFollowers", "getFollows"):
-        cursor = None
-        for _ in range(200):
-            qs = {"actor": POOL_ACTOR, "limit": "100"}
-            if cursor:
-                qs["cursor"] = cursor
-            d, _ = _req(f"{APPVIEW}/xrpc/app.bsky.graph.{rel}?" + urllib.parse.urlencode(qs))
-            key = "followers" if rel == "getFollowers" else "follows"
-            for acct in d.get(key, []):
-                if acct.get("did"):
-                    dids.add(acct["did"])
-            cursor = d.get("cursor")
-            if not cursor:
-                break
+    cursor = None
+    for _ in range(200):
+        qs = {"actor": POOL_ACTOR, "limit": "100"}
+        if cursor:
+            qs["cursor"] = cursor
+        d, _ = _req(f"{APPVIEW}/xrpc/app.bsky.graph.{rel}?" + urllib.parse.urlencode(qs))
+        key = "followers" if rel == "getFollowers" else "follows"
+        for acct in d.get(key, []):
+            if acct.get("did"):
+                dids.add(acct["did"])
+        cursor = d.get("cursor")
+        if not cursor:
+            break
     return dids
 
 
-def _filter_under_limit(dids):
-    """Return (eligible, unknown) where eligible has followersCount < GRACE_LIMIT.
+def _vouched(followers_only, follows):
+    """The followers-only accounts that at least one of POOL_ACTOR's follows follows.
+    getRelationships from each candidate's side: followedBy is set when the other
+    account follows the candidate. Batches of 30 others."""
+    follows = sorted(follows)
+    out = set()
+    for did in followers_only:
+        for i in range(0, len(follows), 30):
+            qs = urllib.parse.urlencode([("actor", did)] + [("others", o) for o in follows[i:i + 30]])
+            d, _ = _req(f"{APPVIEW}/xrpc/app.bsky.graph.getRelationships?{qs}")
+            if any(r.get("followedBy") for r in d.get("relationships", [])):
+                out.add(did)
+                break
+    return out
+
+
+def _get_pool_dids():
+    """POOL_ACTOR's follows, plus those followers whom someone POOL_ACTOR follows also
+    follows (dave, 2026-06-01: "if it's a follower that isn't followed by anyone i'm
+    following then i'm afraid it'll be passed over"). The vouching check costs a few
+    thousand calls, so it runs once per UTC day (pool-cache.json); if it fails, every
+    follower counts, as before."""
+    follows = _graph("getFollows")
+    followers = _graph("getFollowers")
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    cache = _load_json(POOL_CACHE_PATH, {})
+    if cache.get("date") == today:
+        vouched = set(cache.get("vouched", []))
+        # Followers who appeared since the daily check: count them until tomorrow's.
+        vouched |= followers - set(cache.get("checked", []))
+    else:
+        try:
+            followers_only = followers - follows
+            vouched = _vouched(followers_only, follows)
+            _save_json(POOL_CACHE_PATH, {"date": today, "checked": sorted(followers_only),
+                                         "vouched": sorted(vouched)})
+            print(f"  pool: {len(follows)} follows, {len(vouched)}/{len(followers_only)} "
+                  f"followers-only vouched for", flush=True)
+        except Exception as e:
+            print(f"  ! pool vouching check failed, counting every follower: {e}", flush=True)
+            vouched = followers
+    return follows | (followers & vouched) | (follows & followers)
+
+
+_grace_limit = GRACE_LIMIT_FLOOR
+
+
+def grace_limit():
+    """Grace's current follower count (the cap, inclusive), floored at 7000. Keeps the
+    last known value if the lookup fails."""
+    global _grace_limit
+    try:
+        d, _ = _req(f"{APPVIEW}/xrpc/app.bsky.actor.getProfile?"
+                    + urllib.parse.urlencode({"actor": GRACE_HANDLE}))
+        if isinstance(d.get("followersCount"), int):
+            _grace_limit = max(GRACE_LIMIT_FLOOR, d["followersCount"])
+    except Exception as e:
+        print(f"  ! grace limit lookup failed, keeping {_grace_limit}: {e}", flush=True)
+    return _grace_limit
+
+
+def _filter_under_limit(dids, limit):
+    """Return (eligible, unknown) where eligible has followersCount <= limit (Grace's).
 
     unknown contains DIDs whose batch lookup failed or whose followersCount was
     missing/non-int — callers should carry over their previously-asserted labels
@@ -320,7 +470,7 @@ def _filter_under_limit(dids):
                 continue
             followers_count = profile.get("followersCount")
             if isinstance(followers_count, int):
-                if followers_count < GRACE_LIMIT:
+                if followers_count <= limit:
                     eligible.add(did)
                 # else: known over-limit — neither eligible nor unknown, so its
                 # previous labels land in to_negate and get negated correctly.
@@ -330,16 +480,22 @@ def _filter_under_limit(dids):
     return eligible, unknown
 
 
+def _sort_ts(post):
+    """The author feed's ordering key: the earlier of createdAt and indexedAt."""
+    rec = post.get("record", {})
+    return min((rec.get("createdAt") or "")[:19], (post.get("indexedAt") or "")[:19])
+
+
 def _eligible_posts_for_did(did, cutoff_ts, heal_floor_ts):
-    """Fetch top-level posts (no reply, no repost) for a single DID.
+    """Fetch a DID's posts and replies (no reposts), judged by indexedAt as the bot does.
 
     Returns (eligible, heal) where:
-      eligible — list of {uri, cid} with createdAt >= cutoff_ts (currently in-window)
-      heal     — list of {uri, cid} with createdAt in [heal_floor_ts, cutoff_ts)
+      eligible — list of {uri, cid} with indexedAt >= cutoff_ts (not yet judged)
+      heal     — list of {uri, cid} with indexedAt in [heal_floor_ts, cutoff_ts)
                  used to negate any stranded labels from a prior sweep window
 
     Raises on network/API failure.
-    Pages until all non-repost items on a page are older than heal_floor_ts, or
+    Pages until all non-repost items on a page sort before heal_floor_ts, or
     ELIGIBLE_MAX_PAGES is reached.
     """
     eligible = []
@@ -356,26 +512,22 @@ def _eligible_posts_for_did(did, cutoff_ts, heal_floor_ts):
             if item.get("reason"):
                 continue
             post = item.get("post", {})
-            rec = post.get("record", {})
-            # Skip replies.
-            if rec.get("reply"):
+            # Only the account's own posts (replies included; the feed can carry others').
+            if post.get("author", {}).get("did") not in (None, did):
                 continue
-            created_at = rec.get("createdAt", "")
+            indexed_at = (post.get("indexedAt") or "")[:19]
             uri = post.get("uri")
             cid = post.get("cid")
-            if not uri or not cid:
+            if not uri or not cid or not indexed_at:
                 continue
-            if created_at >= cutoff_ts:
+            if indexed_at >= cutoff_ts:
                 eligible.append({"uri": uri, "cid": cid})
-            elif created_at >= heal_floor_ts:
+            elif indexed_at >= heal_floor_ts:
                 heal.append({"uri": uri, "cid": cid})
         # Stop paging when all non-repost items are older than the heal floor —
         # reverse-chronological ordering guarantees later pages are even older.
         non_repost = [it for it in feed if not it.get("reason")]
-        if non_repost and all(
-            (it.get("post", {}).get("record", {}).get("createdAt", "") or "") < heal_floor_ts
-            for it in non_repost
-        ):
+        if non_repost and all(_sort_ts(it.get("post", {})) < heal_floor_ts for it in non_repost):
             break
         cursor = d.get("cursor")
         if not cursor or not feed:
@@ -383,26 +535,21 @@ def _eligible_posts_for_did(did, cutoff_ts, heal_floor_ts):
     return eligible, heal
 
 
-def eligible_cutoff(last_crowning_ts):
-    """Oldest createdAt still in the running, as an ISO string for lexicographic
-    comparison with record timestamps.
+def eligible_cutoff(last_crowning_ts, now=None):
+    """Oldest indexedAt still in the running (ISO, compared lexicographically).
 
-    A crowning at T judged posts from [T-36h, T-12h], so anything newer than
-    T-12h is still unjudged and eligible for a future crown. Floor at now-36h
-    in case the announcer stalls (no post older than a full lookback can win)."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    floor = now - datetime.timedelta(seconds=ELIGIBLE_LOOKBACK_MAX_S)
-    floor_ts = floor.strftime("%Y-%m-%dT%H:%M:%S")
-    if not last_crowning_ts:
-        return floor_ts
-    crowning = datetime.datetime.strptime(last_crowning_ts, "%Y-%m-%dT%H:%M:%S").replace(
-        tzinfo=datetime.timezone.utc)
-    judged_ts = (crowning - datetime.timedelta(seconds=JUDGE_DELAY_S)).strftime("%Y-%m-%dT%H:%M:%S")
-    return max(judged_ts, floor_ts)
+    Each crowning judges the previous UTC day, so posts from the UTC day the last
+    crowning happened on (and later) are unjudged: today's always, yesterday's
+    until today's crowning is out. Never earlier than yesterday 00:00Z: a run only
+    looks one day back, so older posts can't win even if a crowning was missed."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    floor = datetime.datetime.combine(now.date() - datetime.timedelta(days=1), datetime.time())
+    crowned = datetime.datetime.combine(datetime.date.fromisoformat(last_crowning_ts[:10]), datetime.time())
+    return max(floor, crowned).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def eligible_sweep(last_crowning_ts):
-    """Assert top-chicken-eligible on all unjudged top-level posts from pool accounts.
+    """Assert top-chicken-eligible on all unjudged posts and replies from pool accounts.
 
     Returns (pool_size, eligible_accounts, posts_labeled, negated, new_labels, skipped).
     """
@@ -417,7 +564,7 @@ def eligible_sweep(last_crowning_ts):
     previous = _load_eligible_state()  # {uri: {cid, did}}
 
     pool = _get_pool_dids()
-    eligible_dids, unknown_dids = _filter_under_limit(pool)
+    eligible_dids, unknown_dids = _filter_under_limit(pool, grace_limit())
 
     desired = {}        # {uri: {cid, did}}
     heal_posts = {}     # {uri: cid} — posts in [heal_floor_ts, cutoff_ts) to negate
@@ -499,9 +646,11 @@ def main():
             else:
                 last_crowning_ts = state["last_crowning_ts"]
                 new = reconcile(state)
+                retracted = retract(state)
                 print(f"reconciled: current={state['current'][:20]} "
                       f"record={state['record'][:20]} alumni={len(state['alumni'])} "
-                      f"posts={len(state['winning_posts'])} new_labels={new}", flush=True)
+                      f"posts={len(state['winning_posts'])} new_labels={new} "
+                      f"retracted={retracted}", flush=True)
                 # Keep the starter pack in sync (creates it once, appends new
                 # winners as they're crowned). Failures here never block labeling.
                 if STARTER_PACK and LABELER_DID:
@@ -515,7 +664,11 @@ def main():
             print(f"poll error: {e}", flush=True)
         # Eligible-post sweep runs on its own slower cadence, independently of the
         # crown mirror above.
-        if ELIGIBLE_POSTS and time.monotonic() - last_eligible_sweep >= ELIGIBLE_SWEEP_INTERVAL_S:
+        # Never sweep before the crown state is known: without the last crowning the
+        # window can't be placed (a restart whose first poll failed once labeled ~335
+        # already-judged posts, 2026-12-18).
+        if (ELIGIBLE_POSTS and last_crowning_ts
+                and time.monotonic() - last_eligible_sweep >= ELIGIBLE_SWEEP_INTERVAL_S):
             try:
                 pool_sz, elig_accts, posts_lbl, negated, new_lbl, skipped = eligible_sweep(last_crowning_ts)
                 print(
