@@ -76,7 +76,7 @@ func (s *Server) Subscribe() http.Handler {
 
 const (
 	pacingWindow  = 250
-	pacingTimeout = 2 * time.Minute
+	pacingTimeout = 10 * time.Minute
 )
 
 func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor int64, remoteAddr string) {
