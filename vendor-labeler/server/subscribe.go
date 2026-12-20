@@ -80,6 +80,22 @@ func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor 
 	conn.EnableWriteCompression(false)
 	defer conn.Close()
 
+	// Local change: read from the client for as long as it's connected. gorilla/websocket handles control frames
+	// only while something reads, so without this the labeler never answered a client's pings. Bluesky's appview
+	// ingester pings and drops the connection when no pong comes (~43 s), mid-backfill, and retries with growing
+	// backoff (2026-12-19, after the move off Railway, whose proxy had been answering pings). The reader also
+	// notices a client hanging up, which ends the stream (ctx) instead of waiting for the next failed write.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer cancel()
+		for {
+			if _, _, err := conn.NextReader(); err != nil {
+				return
+			}
+		}
+	}()
+
 	wakeCh := make(chan struct{}, 1)
 
 	s.mu.Lock()
@@ -160,6 +176,8 @@ func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor 
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
 			err := conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
 			if err != nil {
