@@ -74,6 +74,11 @@ func (s *Server) Subscribe() http.Handler {
 	})
 }
 
+const (
+	pacingWindow  = 250
+	pacingTimeout = 2 * time.Minute
+)
+
 func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor int64, remoteAddr string) {
 	log := zerolog.Ctx(ctx)
 
@@ -87,6 +92,15 @@ func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor 
 	// notices a client hanging up, which ends the stream (ctx) instead of waiting for the next failed write.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Pongs to our own pings, for pacing the backfill (send).
+	pongCh := make(chan struct{}, 1)
+	conn.SetPongHandler(func(string) error {
+		select {
+		case pongCh <- struct{}{}:
+		default:
+		}
+		return nil
+	})
 	go func() {
 		defer cancel()
 		for {
@@ -109,6 +123,36 @@ func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor 
 		activeSubscriptions.WithLabelValues(s.did).Set(float64(len(s.wakeChans)))
 		s.mu.Unlock()
 	}()
+
+	// Local change: pace the stream. Every pacingWindow labels, ping and wait for the client's pong, so the labeler
+	// never runs more than that far ahead of what the client has read. Without it a backfill fills every buffer on
+	// the way (Cloudflare's included), and a client that reads slowly sees its own pings answered only after it has
+	// worked through all of that, later than its ping timeout.
+	sent := 0
+	send := func(seq int64, label comatproto.LabelDefs_Label) error {
+		if err := s.sendLabel(ctx, conn, seq, label); err != nil {
+			return err
+		}
+		sent++
+		if sent%pacingWindow != 0 {
+			return nil
+		}
+		select {
+		case <-pongCh:
+		default:
+		}
+		if err := conn.WriteControl(websocket.PingMessage, []byte("pace"), time.Now().Add(5*time.Second)); err != nil {
+			return err
+		}
+		select {
+		case <-pongCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pacingTimeout):
+			return fmt.Errorf("no pong within %s after %d labels", pacingTimeout, sent)
+		}
+	}
 
 	var lastKey int64
 	if cursor >= 0 {
@@ -141,7 +185,7 @@ func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor 
 		var entries []Entry
 		err := s.db.Model(&entries).Where("seq > ?", cursor).Order("seq asc").FindInBatches(&entries, 100, func(tx *gorm.DB, batch int) error {
 			for _, e := range entries {
-				if err := s.sendLabel(ctx, conn, e.Seq, e.ToLabel()); err != nil {
+				if err := send(e.Seq, e.ToLabel()); err != nil {
 					return err
 				}
 				lastKey = e.Seq
@@ -189,7 +233,7 @@ func (s *Server) streamLabels(ctx context.Context, conn *websocket.Conn, cursor 
 			var entries []Entry
 			err := s.db.Model(&entries).Where("seq > ?", lastKey).Order("seq asc").FindInBatches(&entries, 100, func(tx *gorm.DB, batch int) error {
 				for _, e := range entries {
-					if err := s.sendLabel(ctx, conn, e.Seq, e.ToLabel()); err != nil {
+					if err := send(e.Seq, e.ToLabel()); err != nil {
 						return err
 					}
 					lastKey = e.Seq
